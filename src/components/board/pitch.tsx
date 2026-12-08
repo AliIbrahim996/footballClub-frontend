@@ -28,7 +28,7 @@ export const PITCHES: Record<PitchKind, Spec> = {
 export const PITCH_KINDS = Object.keys(PITCHES) as PitchKind[];
 export const VIEWBOX = Object.fromEntries(PITCH_KINDS.map((k) => [k, PITCHES[k].vb])) as Record<PitchKind, Spec["vb"]>;
 
-const THEMES = {
+export const THEMES = {
   green: { a: "#2f7d3a", b: "#33853f", line: "#ffffff", stripes: true },
   plain: { a: "#2f7d3a", b: "#2f7d3a", line: "#ffffff", stripes: false },
   grey: { a: "#e5e7eb", b: "#d9dce1", line: "#6b7280", stripes: true },

@@ -5,14 +5,16 @@ import {
   Type, Undo2, Waves, X,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useEffect, useMemo, useRef, useState } from "react";
+import dynamic from "next/dynamic";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 import { call } from "@/lib/client";
 import { SIGNUPS_OPEN } from "@/lib/flags";
 import type { BoardItem, BoardState, Plan } from "@/lib/types";
 import { Button, Card, Field, Input, LinkButton } from "../ui";
-import { FORMATIONS, arrangeFormation, easeInOut, formationFits, shiftSteps, stepPositions, svgToPng, uid, wavy } from "./geometry";
-import { PITCH_KINDS, Pitch, VIEWBOX } from "./pitch";
+import type { CameraPreset } from "./board3d";
+import { FORMATIONS, arrangeFormation, easeInOut, formationFits, hitFlat, isFlat, shiftSteps, stepPositions, svgToPng, uid, wavy } from "./geometry";
+import { PITCHES, PITCH_KINDS, Pitch, VIEWBOX } from "./pitch";
 
 type Tool = "select" | "home" | "away" | "neutral" | "ball" | "cone" | "goal" | "run" | "pass" | "dribble" | "zone" | "text" | "erase";
 const TEAM_COLOR = { home: "#2563eb", away: "#dc2626", neutral: "#f59e0b" } as const;
@@ -21,6 +23,30 @@ const MAX_STEPS = 12;
 const STEP_MS = 1400; // one step of the play at 1x speed (explanatory motion, so longer than UI transitions)
 const SPEEDS = [0.5, 1, 2] as const;
 const TAG_PRESETS = ["attack", "defense", "set-piece", "counter", "pressing", "transition"] as const;
+
+// three.js is loaded only when the 3D view is shown, so 2D users and the landing page never download it.
+const Board3D = dynamic(() => import("./board3d"), {
+  ssr: false,
+  loading: () => <div className="size-full animate-pulse bg-[#0d1710]" aria-busy />,
+});
+
+/** The chosen view (3D by default), remembered in this browser. */
+type View = "2d" | "3d";
+const VIEW_KEY = "pitchside.board.view";
+const viewListeners = new Set<() => void>();
+const viewStore = {
+  subscribe(fn: () => void) { viewListeners.add(fn); return () => viewListeners.delete(fn); },
+  get(): View {
+    try { return window.localStorage.getItem(VIEW_KEY) === "2d" ? "2d" : "3d"; } catch { return "3d"; }
+  },
+  set(v: View) {
+    try { window.localStorage.setItem(VIEW_KEY, v); } catch { /* not remembered, still switches below */ }
+    viewOverride = v;
+    viewListeners.forEach((fn) => fn());
+  },
+};
+let viewOverride: View | null = null;
+const readView = () => viewOverride ?? viewStore.get();
 
 type BoardProps = {
   plan?: Plan;
@@ -39,6 +65,10 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   const [past, setPast] = useState<BoardState[]>([]);
   const [future, setFuture] = useState<BoardState[]>([]);
   const [tool, setTool] = useState<Tool>("select");
+  const storedView = useSyncExternalStore(viewStore.subscribe, readView, () => "3d" as View);
+  const [noWebgl, setNoWebgl] = useState(false);
+  const view: View = noWebgl ? "2d" : storedView;
+  const [cam, setCam] = useState<{ preset: CameraPreset; n: number }>({ preset: "tv", n: 0 });
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState<BoardItem | null>(null);
   const drag = useRef<{ id: string; dx: number; dy: number; before: BoardState } | null>(null);
@@ -207,6 +237,20 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
     }
   }
 
+  // --- 3D view input: the same handlers, fed with points on the pitch -----------------------------------------
+  const findHit = (p: Pt, solid: string | null) =>
+    (solid ? board.items.find((i) => i.id === solid) : undefined) ?? hitFlat(board.items.filter(isFlat), p);
+  function down3d(p: Pt, solid: string | null, capture: () => void): boolean {
+    const hit = findHit(p, solid);
+    if (hit && itemDown(hit, p, capture)) return true;
+    backgroundDown(p, capture);
+    return tool !== "select" && tool !== "erase"; // with Select/Eraser an empty press orbits the camera
+  }
+  function double3d(p: Pt, solid: string | null) {
+    const hit = findHit(p, solid);
+    if (hit) editLabel(hit);
+  }
+
   function editLabel(item: BoardItem) {
     if (playing) return;
     if (item.kind === "player") {
@@ -330,6 +374,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
 
   const [vx, vy, vw, vh] = VIEWBOX[board.pitch];
   const all = draft ? [...board.items, draft] : board.items;
+  const is3d = view === "3d";
   // Movement trails: where each item came from in the previous step (only while editing a later step).
   const trails = simulation && !playing && current > 0
     ? board.items.flatMap((it) => {
@@ -337,6 +382,11 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
         return a && b && Math.hypot(b[0] - a[0], b[1] - a[1]) > 2 ? [{ id: it.id, a, b }] : [];
       })
     : [];
+  // The 3D view redraws its ground texture only when the flat drawing changes.
+  const flatKey = is3d
+    ? JSON.stringify([board.pitch, all.filter(isFlat), trails, selected && all.find((i) => i.id === selected && isFlat(i)) ? selected : null])
+    : "";
+  const solids3d = is3d ? all.filter((i) => !isFlat(i)).map(placed) : [];
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4 xl:grid-cols-[minmax(0,1fr)_300px]">
@@ -357,12 +407,41 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
         </Card>
 
         {/* Board */}
-        <div className="overflow-hidden rounded-2xl border border-line bg-surface-2 shadow-sm">
+        <div className="relative overflow-hidden rounded-2xl border border-line bg-surface-2 shadow-sm">
+          <div className="absolute end-2 top-2 z-10 flex gap-1.5">
+            {is3d && (
+              <div className="flex rounded-lg bg-black/55 p-0.5 text-xs font-medium text-white backdrop-blur" role="group" aria-label={t("view3d.camera")}>
+                {(["tv", "top"] as const).map((c) => (
+                  <button key={c} type="button" onClick={() => setCam((v) => ({ preset: c, n: v.n + 1 }))} aria-pressed={cam.preset === c}
+                    className={`h-8 rounded-md px-2.5 ${cam.preset === c ? "bg-white/25" : "hover:bg-white/15"}`}>{t(`view3d.${c}`)}</button>
+                ))}
+              </div>
+            )}
+            <div className="flex rounded-lg bg-black/55 p-0.5 text-xs font-semibold text-white backdrop-blur" role="radiogroup" aria-label={t("view3d.label")}>
+              {(["2d", "3d"] as const).map((v) => (
+                <button key={v} type="button" role="radio" aria-checked={view === v} disabled={v === "3d" && noWebgl}
+                  onClick={() => viewStore.set(v)}
+                  className={`h-8 min-w-10 rounded-md px-2.5 disabled:opacity-40 ${view === v ? "bg-white text-black" : "hover:bg-white/15"}`}>{t(`view3d.${v}`)}</button>
+              ))}
+            </div>
+          </div>
+          {is3d && (
+            <div className={`${PITCHES[board.pitch].portrait ? "h-[min(82vh,130vw)]" : "h-[min(78vh,64vw)]"} min-h-[340px] w-full`}>
+              <Board3D
+                pitch={board.pitch} solids={solids3d} selected={selected} flatKey={flatKey} getFlatSvg={() => svgRef.current}
+                tool={tool} interactive={!playing} camera={cam} label={t("boardLabel")}
+                onDown={down3d} onMove={moveTo} onUp={onUp} onDouble={double3d} onUnsupported={() => setNoWebgl(true)}
+              />
+            </div>
+          )}
+          {/* In 3D the SVG stays mounted but invisible: it is the ground texture, and Save/Export still read it. */}
           <svg
             ref={svgRef}
             viewBox={`${vx} ${vy} ${vw} ${vh}`}
-            className={`mx-auto block max-h-[78vh] w-full touch-none select-none ${tool === "select" || playing ? "cursor-default" : "cursor-crosshair"}`}
-            role="img" aria-label={t("boardLabel")}
+            className={is3d
+              ? "pointer-events-none absolute start-0 top-0 size-px opacity-0"
+              : `mx-auto block max-h-[78vh] w-full touch-none select-none ${tool === "select" || playing ? "cursor-default" : "cursor-crosshair"}`}
+            role="img" aria-label={t("boardLabel")} aria-hidden={is3d || undefined}
             onPointerDown={(e) => backgroundDown(point(e), () => (e.target as Element).setPointerCapture?.(e.pointerId))}
             onPointerMove={(e) => moveTo(point(e))} onPointerUp={onUp} onPointerCancel={onUp}
           >
@@ -383,7 +462,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
             {all.map((item) => {
               const shown = placed(item);
               return (
-                <g key={item.id} onPointerDown={(e) => { const el = e.currentTarget; if (itemDown(item, point(e), () => el.setPointerCapture?.(e.pointerId))) e.stopPropagation(); }} onDoubleClick={() => editLabel(item)} className={playing ? "" : tool === "erase" ? "cursor-pointer" : "cursor-grab"}>
+                <g key={item.id} data-solid={isFlat(item) ? undefined : ""} onPointerDown={(e) => { const el = e.currentTarget; if (itemDown(item, point(e), () => el.setPointerCapture?.(e.pointerId))) e.stopPropagation(); }} onDoubleClick={() => editLabel(item)} className={playing ? "" : tool === "erase" ? "cursor-pointer" : "cursor-grab"}>
                   <Item item={shown} />
                   {selected === item.id && !playing && <Selection item={shown} />}
                 </g>
@@ -391,7 +470,8 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
             })}
           </svg>
         </div>
-        <p className="text-xs text-muted">{t("hint")}</p>
+        <p className="text-xs text-muted">{is3d ? t("view3d.hint") : t("hint")}</p>
+        {noWebgl && <p className="text-xs text-danger" role="status">{t("view3d.unsupported")}</p>}
 
         {simulation && (
           <Card className="space-y-3 p-4" aria-label={t("sim.title")}>

@@ -5,7 +5,7 @@
 ## What it does
 - Squad management: store player profiles (contact details, club, photo) and search the squad.
 - Player evaluation: rate each player from 1 to 5 on technical, physical, tactical and mental skills; see averages and rankings on a dashboard.
-- Tactics board: place home/away players, ball, cones and goals on a full pitch, half pitch, penalty box or blank pitch; draw runs, passes, dribbles and zones; load formations such as 4-4-2, 4-3-3, 3-5-2; undo/redo; export as PNG.
+- Tactics board: place home/away players, ball, cones and goals on a full pitch, half pitch, penalty box or blank pitch; draw runs, passes, dribbles and zones; load formations such as 4-4-2, 4-3-3, 3-5-2; undo/redo; export as PNG. The board can also be edited and viewed in 3D (player figures, orbit camera).
 - Plans: save boards as tactical plans, filter by manager, reopen and edit later.
 
 ## Pricing

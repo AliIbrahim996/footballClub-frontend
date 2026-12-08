@@ -175,3 +175,24 @@ export function stepPositions(items: BoardItem[], steps: BoardStep[] = []): Posi
   }
   return out;
 }
+
+/** Items drawn flat on the pitch (lines, zones, labels); players, balls, cones and goals stand on it. */
+export const isFlat = (i: BoardItem) => i.kind === "arrow" || i.kind === "zone" || i.kind === "text";
+
+/** The flat item under a board point, topmost first (used where items are not DOM elements, e.g. the 3D view). */
+export function hitFlat(items: BoardItem[], [x, y]: [number, number]): BoardItem | undefined {
+  for (let k = items.length - 1; k >= 0; k--) {
+    const i = items[k];
+    if (i.kind === "arrow") {
+      const [[x1, y1], [x2, y2]] = i.points;
+      const len2 = (x2 - x1) ** 2 + (y2 - y1) ** 2 || 1;
+      const t = Math.max(0, Math.min(1, ((x - x1) * (x2 - x1) + (y - y1) * (y2 - y1)) / len2));
+      if (Math.hypot(x - (x1 + t * (x2 - x1)), y - (y1 + t * (y2 - y1))) <= 14) return i;
+    } else if (i.kind === "zone") {
+      if (x >= i.x && x <= i.x + Math.abs(i.w) && y >= i.y && y <= i.y + Math.abs(i.h)) return i;
+    } else if (i.kind === "text") {
+      if (x >= i.x - 4 && x <= i.x + i.text.length * 14 + 4 && y >= i.y - 26 && y <= i.y + 8) return i;
+    }
+  }
+  return undefined;
+}

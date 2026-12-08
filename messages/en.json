@@ -212,6 +212,16 @@
         "pressing": "Pressing",
         "transition": "Transition"
       }
+    },
+    "view3d": {
+      "label": "View",
+      "2d": "2D",
+      "3d": "3D",
+      "camera": "Camera",
+      "tv": "Broadcast",
+      "top": "Top",
+      "hint": "3D: drag empty pitch to rotate, right-drag (two fingers) to pan, scroll or pinch to zoom. Tools work as in 2D: place, drag players, draw lines; double-click to rename.",
+      "unsupported": "3D is not available in this browser (WebGL is off), so the board is shown in 2D."
     }
   },
   "landing": {
