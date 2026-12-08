@@ -136,9 +136,11 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
 
   const countTeam = (team: string) => board.items.filter((i) => i.kind === "player" && i.team === team).length;
 
-  function onBackgroundDown(e: React.PointerEvent) {
+  // Input handlers work in board coordinates, so the 2D SVG and the 3D view share them.
+  // `capture` keeps the pointer (pointer capture) while a drag or a drawing is in progress.
+  type Pt = [number, number];
+  function backgroundDown([x, y]: Pt, capture: () => void) {
     if (playing) return;
-    const [x, y] = point(e);
     setSelected(null);
     if (tool === "home" || tool === "away" || tool === "neutral") {
       commit({ ...board, items: [...board.items, { id: uid(), kind: "player", team: tool, label: String(Math.min(99, countTeam(tool) + 1)), x, y }] });
@@ -148,29 +150,27 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
       const text = window.prompt(t("textPrompt"));
       if (text) commit({ ...board, items: [...board.items, { id: uid(), kind: "text", x, y, text }] });
     } else if (tool === "run" || tool === "pass" || tool === "dribble") {
-      (e.target as Element).setPointerCapture?.(e.pointerId);
+      capture();
       setDraft({ id: uid(), kind: "arrow", style: tool, points: [[x, y], [x, y]] });
     } else if (tool === "zone") {
-      (e.target as Element).setPointerCapture?.(e.pointerId);
+      capture();
       setDraft({ id: uid(), kind: "zone", x, y, w: 0, h: 0 });
     }
   }
 
-  function onItemDown(e: React.PointerEvent, item: BoardItem) {
-    // Only select/erase act on existing items; every other tool starts on the pitch beneath them.
-    if (playing || (tool !== "select" && tool !== "erase")) return;
-    e.stopPropagation();
-    if (tool === "erase") { commit({ ...board, items: board.items.filter((i) => i.id !== item.id) }); return; }
+  /** Returns true when the press was used by the item (select/erase); other tools act on the pitch beneath it. */
+  function itemDown(item: BoardItem, [x, y]: Pt, capture: () => void): boolean {
+    if (playing || (tool !== "select" && tool !== "erase")) return false;
+    if (tool === "erase") { commit({ ...board, items: board.items.filter((i) => i.id !== item.id) }); return true; }
     setSelected(item.id);
     const shown = placed(item);
-    if (shown.kind === "arrow") return;
-    const [x, y] = point(e);
-    (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
+    if (shown.kind === "arrow") return true;
+    capture();
     drag.current = { id: item.id, dx: shown.x - x, dy: shown.y - y, before: board };
+    return true;
   }
 
-  function onMove(e: React.PointerEvent) {
-    const [x, y] = point(e);
+  function moveTo([x, y]: Pt) {
     if (drag.current) {
       const { id, dx, dy } = drag.current;
       const to: [number, number] = [x + dx, y + dy];
@@ -363,7 +363,8 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
             viewBox={`${vx} ${vy} ${vw} ${vh}`}
             className={`mx-auto block max-h-[78vh] w-full touch-none select-none ${tool === "select" || playing ? "cursor-default" : "cursor-crosshair"}`}
             role="img" aria-label={t("boardLabel")}
-            onPointerDown={onBackgroundDown} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
+            onPointerDown={(e) => backgroundDown(point(e), () => (e.target as Element).setPointerCapture?.(e.pointerId))}
+            onPointerMove={(e) => moveTo(point(e))} onPointerUp={onUp} onPointerCancel={onUp}
           >
             <defs>
               {["#ffffff", "#fde047"].map((c) => (
@@ -382,7 +383,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
             {all.map((item) => {
               const shown = placed(item);
               return (
-                <g key={item.id} onPointerDown={(e) => onItemDown(e, item)} onDoubleClick={() => editLabel(item)} className={playing ? "" : tool === "erase" ? "cursor-pointer" : "cursor-grab"}>
+                <g key={item.id} onPointerDown={(e) => { const el = e.currentTarget; if (itemDown(item, point(e), () => el.setPointerCapture?.(e.pointerId))) e.stopPropagation(); }} onDoubleClick={() => editLabel(item)} className={playing ? "" : tool === "erase" ? "cursor-pointer" : "cursor-grab"}>
                   <Item item={shown} />
                   {selected === item.id && !playing && <Selection item={shown} />}
                 </g>
