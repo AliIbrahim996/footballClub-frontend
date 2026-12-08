@@ -25,6 +25,8 @@ export type Board3DProps = {
   onDown: (p: Pt, hit: string | null, capture: () => void) => boolean;
   onMove: (p: Pt) => void;
   onUp: () => void;
+  /** The gesture was interrupted (second finger, cancelled pointer): drop a half-drawn line, keep a drag where it is. */
+  onCancel: () => void;
   onDouble: (p: Pt, hit: string | null) => void;
   /** WebGL is not available: the caller falls back to 2D. */
   onUnsupported: () => void;
@@ -35,6 +37,7 @@ const TEAM_COLOR = { home: "#2563eb", away: "#dc2626", neutral: "#f59e0b" } as c
 const SHORTS = { home: "#f8fafc", away: "#111827", neutral: "#1f2937" } as const;
 const SKIN = "#d6a77a";
 const TEX_SCALE = 2; // ground texture pixels per board unit
+const PLACE_TOOLS = new Set(["home", "away", "neutral", "ball", "cone", "goal", "text"]);
 
 /** One shared set of geometries and materials; every figure on the pitch reuses them. */
 function makeKit() {
@@ -290,10 +293,29 @@ export default function Board3D(props: Board3DProps) {
         : null;
       return { hit, p };
     };
+    // Gesture rules: one press at a time edits; any second pointer belongs to the camera (two-finger pan/pinch).
+    // On touch, placing tools act on a tap (release without moving), so a one-finger camera drag places nothing.
+    const active = new Set<number>(); // pointers currently down on the canvas
     let owned: number | null = null; // pointer id of a press we took from the camera
+    let tap: { id: number; x: number; y: number } | null = null; // pending touch placement
+    const release = () => {
+      owned = null;
+      controls.enabled = true;
+    };
     const down = (e: PointerEvent) => {
+      active.add(e.pointerId);
       const P = latest.current;
-      if (!P.interactive || e.button !== 0 || owned !== null) return;
+      if (active.size > 1) {
+        // A second finger: hand the gesture to the camera and drop whatever the first finger started.
+        tap = null;
+        if (owned !== null) { release(); P.onCancel(); }
+        return;
+      }
+      if (!P.interactive || e.button !== 0) return;
+      if (e.pointerType === "touch" && PLACE_TOOLS.has(P.tool)) {
+        tap = { id: e.pointerId, x: e.clientX, y: e.clientY };
+        return;
+      }
       const { hit, p } = cast(e);
       if (!p) return;
       const capture = () => { try { dom.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ } };
@@ -309,6 +331,7 @@ export default function Board3D(props: Board3DProps) {
         if (p) P.onMove(p);
         return;
       }
+      if (tap?.id === e.pointerId && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8) tap = null; // it became a camera drag
       if (e.buttons) return;
       const { hit } = cast(e);
       dom.style.cursor = !P.interactive ? "grab"
@@ -316,10 +339,17 @@ export default function Board3D(props: Board3DProps) {
           : P.tool === "select" || P.tool === "erase" ? "grab" : "crosshair";
     };
     const up = (e: PointerEvent) => {
+      active.delete(e.pointerId);
+      const P = latest.current;
+      if (tap?.id === e.pointerId) {
+        tap = null;
+        const { hit, p } = cast(e);
+        if (p && e.type === "pointerup" && P.interactive && P.onDown(p, hit, () => {})) P.onUp();
+        return;
+      }
       if (owned !== e.pointerId) return;
-      owned = null;
-      controls.enabled = true;
-      latest.current.onUp();
+      release();
+      if (e.type === "pointercancel") P.onCancel(); else P.onUp();
     };
     const dbl = (e: MouseEvent) => {
       if (!latest.current.interactive) return;
@@ -465,7 +495,9 @@ export default function Board3D(props: Board3DProps) {
         s.objects.set(item.id, e);
       } else if (item.kind === "player") {
         const dx = x - e.x, dz = z - e.z;
-        if (Math.hypot(dx, dz) > 0.75) e.obj.rotation.y = Math.atan2(dx, dz); // turn to face where they are going
+        // Turn to face where they are going during drags and playback; a jump between steps keeps the facing.
+        const d = Math.hypot(dx, dz);
+        if (d > 0.75 && d < 60) e.obj.rotation.y = Math.atan2(dx, dz);
       }
       if (item.kind === "goal") e.obj.rotation.y = z > 0 ? Math.PI : 0; // net away from the centre of the pitch
       e.obj.position.set(x, 0, z);

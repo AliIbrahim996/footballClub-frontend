@@ -246,6 +246,10 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
     backgroundDown(p, capture);
     return tool !== "select" && tool !== "erase"; // with Select/Eraser an empty press orbits the camera
   }
+  function cancel3d() {
+    if (drag.current) onUp(); // keep the player where the drag left them
+    setDraft(null);
+  }
   function double3d(p: Pt, solid: string | null) {
     const hit = findHit(p, solid);
     if (hit) editLabel(hit);
@@ -430,7 +434,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
               <Board3D
                 pitch={board.pitch} solids={solids3d} selected={selected} flatKey={flatKey} getFlatSvg={() => svgRef.current}
                 tool={tool} interactive={!playing} camera={cam} label={t("boardLabel")}
-                onDown={down3d} onMove={moveTo} onUp={onUp} onDouble={double3d} onUnsupported={() => setNoWebgl(true)}
+                onDown={down3d} onMove={moveTo} onUp={onUp} onCancel={cancel3d} onDouble={double3d} onUnsupported={() => setNoWebgl(true)}
               />
             </div>
           )}

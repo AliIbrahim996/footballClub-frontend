@@ -491,6 +491,7 @@
       "fields": "11 playing fields: full, half, penalty box, portrait, grey, white and futsal",
       "draw": "Home, away and neutral players, ball, cones, goals, runs, passes, dribbles, zones and text",
       "formations": "One-click formations such as 4-4-2, 4-3-3, 3-5-2 and 4-2-3-1",
+      "threeD": "Edit in 3D: player figures on a 3D pitch, a camera you can rotate and zoom, and a top view",
       "export": "Undo and redo, autosave in your browser and PNG export"
     },
     "upgradeTitle": "Run the whole club",

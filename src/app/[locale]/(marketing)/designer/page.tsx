@@ -14,7 +14,7 @@ export async function generateMetadata({ params }: P): Promise<Metadata> {
   return { title: t("metaTitle"), description: t("metaDescription"), alternates: alternates(locale, "/designer") };
 }
 
-const POINTS = ["fields", "draw", "formations", "export"] as const;
+const POINTS = ["fields", "draw", "formations", "threeD", "export"] as const;
 
 export default async function DesignerPage({ params }: P) {
   const { locale } = await params;
