@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { BoardItem, PitchKind } from "@/lib/types";
+import { TEAM_COLOR, easeInOut } from "./geometry";
 import { PITCHES, THEMES } from "./pitch";
 
 type Pt = [number, number];
@@ -14,6 +15,8 @@ export type Board3DProps = {
   /** Players, balls, cones and goals at the positions to show (already interpolated while a play runs). */
   solids: BoardItem[];
   selected: string | null;
+  /** A line or zone being drawn right now: shown as a light overlay until released (then it joins the texture). */
+  draft: BoardItem | null;
   /** Changes whenever the flat drawing (pitch, arrows, zones, text, trails) changes; the ground texture is redrawn. */
   flatKey: string;
   /** The 2D board SVG. Everything flat on it becomes the ground texture, so both views draw lines identically. */
@@ -28,16 +31,25 @@ export type Board3DProps = {
   /** The gesture was interrupted (second finger, cancelled pointer): drop a half-drawn line, keep a drag where it is. */
   onCancel: () => void;
   onDouble: (p: Pt, hit: string | null) => void;
+  /** Opened by switching from 2D: start looking straight down (like the flat board) and tilt into the chosen view. */
+  intro: boolean;
+  /** Switching back to 2D: tilt to the top view, then call onExited so the flat board takes over seamlessly. */
+  exiting: boolean;
+  onExited: () => void;
+  /** Changes when players should face the way their team attacks again (e.g. after lining up in a formation). */
+  faceNonce: number;
   /** WebGL is not available: the caller falls back to 2D. */
   onUnsupported: () => void;
   label: string;
 };
 
-const TEAM_COLOR = { home: "#2563eb", away: "#dc2626", neutral: "#f59e0b" } as const;
 const SHORTS = { home: "#f8fafc", away: "#111827", neutral: "#1f2937" } as const;
 const SKIN = "#d6a77a";
 const TEX_SCALE = 2; // ground texture pixels per board unit
-const PLACE_TOOLS = new Set(["home", "away", "neutral", "ball", "cone", "goal", "text"]);
+const CAMERA_MS = 750; // camera moves: long enough to follow where you are going, short enough not to wait for
+const reducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+// On touch these act on a tap (release without moving), so a camera gesture never places or erases by accident.
+const TAP_TOOLS = new Set(["home", "away", "neutral", "ball", "cone", "goal", "text", "erase"]);
 
 /** One shared set of geometries and materials; every figure on the pitch reuses them. */
 function makeKit() {
@@ -201,6 +213,8 @@ type Scene = {
   solids: THREE.Group;
   objects: Map<string, { sig: string; obj: THREE.Object3D; x: number; z: number }>;
   ring: THREE.Mesh;
+  line: THREE.Mesh<THREE.BoxGeometry, THREE.MeshBasicMaterial>;
+  zone: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
   kit: Kit;
   light: THREE.DirectionalLight;
   render: () => void;
@@ -213,12 +227,56 @@ export default function Board3D(props: Board3DProps) {
   const latest = useRef(props);
   useLayoutEffect(() => { latest.current = props; });
 
+  // --- camera moves -------------------------------------------------------------------------------------------
+  // Eased flight from wherever the camera is (the user may have orbited) to a preset. One flight at a time; a new
+  // one starts from the current position, so rapid clicks retarget smoothly instead of jumping.
+  const flight = useRef<{ raf: number; timer: number; exit: boolean }>({ raf: 0, timer: 0, exit: false });
+  const stopFlight = () => {
+    cancelAnimationFrame(flight.current.raf);
+    window.clearTimeout(flight.current.timer);
+  };
+  const pose = (s: Scene, preset: CameraPreset) => {
+    const [, , vw, vh] = PITCHES[latest.current.pitch].vb;
+    const fit = Math.max(vw / Math.max(s.camera.aspect, 0.6), vh) / (2 * Math.tan(THREE.MathUtils.degToRad(s.camera.fov / 2)));
+    if (preset === "top") return new THREE.Vector3(0, fit * 1.12, 0.01);
+    const d = fit * 1.08, a = THREE.MathUtils.degToRad(48);
+    return new THREE.Vector3(0, d * Math.sin(a), d * Math.cos(a));
+  };
+  const place = (s: Scene, to: THREE.Vector3) => {
+    s.camera.position.copy(to);
+    s.controls.target.set(0, 0, 0);
+    s.controls.update();
+    s.render();
+  };
+  const fly = (s: Scene, to: THREE.Vector3, done?: () => void, exit = false) => {
+    stopFlight();
+    flight.current.exit = exit;
+    if (reducedMotion()) { place(s, to); done?.(); return; }
+    const from = s.camera.position.clone(), fromTarget = s.controls.target.clone(), origin = new THREE.Vector3();
+    const t0 = performance.now();
+    const finish = () => { stopFlight(); place(s, to); flight.current.exit = false; done?.(); };
+    const frame = (now: number) => {
+      const k = Math.min(1, (now - t0) / CAMERA_MS);
+      if (k >= 1) return finish();
+      const e = easeInOut(k);
+      s.camera.position.lerpVectors(from, to, e);
+      s.controls.target.lerpVectors(fromTarget, origin, e);
+      s.controls.update();
+      s.render();
+      flight.current.raf = requestAnimationFrame(frame);
+    };
+    flight.current.raf = requestAnimationFrame(frame);
+    // Background tabs pause animation frames; a camera glide simply resumes later, but a pending switch to 2D must not
+    // wait for the tab to come back.
+    if (exit) flight.current.timer = window.setTimeout(finish, CAMERA_MS + 250);
+  };
+
   // --- scene setup (once) ------------------------------------------------------------------------------------
   useEffect(() => {
     const el = host.current!;
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+      renderer = new THREE.WebGLRenderer({ antialias: true });
     } catch {
       latest.current.onUnsupported();
       return;
@@ -269,6 +327,15 @@ export default function Board3D(props: Board3DProps) {
     ring.position.y = 0.8;
     ring.visible = false;
     scene.add(ring);
+    // Overlay for a line or zone being drawn; cheaper than redrawing the ground texture on every pointer move.
+    const line = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshBasicMaterial({ color: "#fde047" }));
+    line.visible = false;
+    scene.add(line);
+    const zone = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.MeshBasicMaterial({ color: "#fde047", transparent: true, opacity: 0.3, depthWrite: false, side: THREE.DoubleSide }));
+    zone.rotation.x = -Math.PI / 2;
+    zone.position.y = 0.7;
+    zone.visible = false;
+    scene.add(zone);
 
     const render = () => renderer.render(scene, camera);
 
@@ -312,7 +379,8 @@ export default function Board3D(props: Board3DProps) {
         return;
       }
       if (!P.interactive || e.button !== 0) return;
-      if (e.pointerType === "touch" && PLACE_TOOLS.has(P.tool)) {
+      // Text opens a dialog: do it on release with any pointer, so the dialog never swallows the release.
+      if ((e.pointerType === "touch" && TAP_TOOLS.has(P.tool)) || P.tool === "text") {
         tap = { id: e.pointerId, x: e.clientX, y: e.clientY };
         return;
       }
@@ -369,8 +437,9 @@ export default function Board3D(props: Board3DProps) {
     controls.maxDistance = 4200;
     controls.screenSpacePanning = false;
     controls.addEventListener("change", render);
+    controls.addEventListener("start", () => { if (!flight.current.exit) stopFlight(); }); // grabbing the camera interrupts a move
 
-    S.current = { renderer, scene, camera, controls, ground, apron, texture, canvas, solids, objects: new Map(), ring, kit, light, render, center: [0, 0] };
+    S.current = { renderer, scene, camera, controls, ground, apron, texture, canvas, solids, objects: new Map(), ring, line, zone, kit, light, render, center: [0, 0] };
 
     const resize = () => {
       const w = el.clientWidth, h = el.clientHeight;
@@ -401,7 +470,10 @@ export default function Board3D(props: Board3DProps) {
         texture.dispose();
         ground.geometry.dispose(); ground.material.dispose();
         apron.geometry.dispose(); apron.material.dispose();
+        line.geometry.dispose(); line.material.dispose();
+        zone.geometry.dispose(); zone.material.dispose();
       }
+      stopFlight();
       renderer.dispose();
       renderer.forceContextLoss(); // browsers cap live WebGL contexts; free this one when switching back to 2D
       dom.remove();
@@ -411,6 +483,7 @@ export default function Board3D(props: Board3DProps) {
 
   // --- pitch size, surroundings and camera framing ----------------------------------------------------------
   const { pitch, camera: cam } = props;
+  const framed = useRef(false);
   useEffect(() => {
     const s = S.current;
     if (!s) return;
@@ -423,17 +496,44 @@ export default function Board3D(props: Board3DProps) {
     s.apron.geometry = new THREE.PlaneGeometry(vw + 520, vh + 520);
     const th = THEMES[spec.theme];
     s.apron.material.color.set(spec.theme === "white" || spec.theme === "grey" ? "#9aa3ad" : new THREE.Color(th.a).multiplyScalar(0.78));
-    // Frame the whole pitch from the chosen angle.
-    const fit = Math.max(vw / Math.max(s.camera.aspect, 0.6), vh) / (2 * Math.tan(THREE.MathUtils.degToRad(s.camera.fov / 2)));
-    if (cam.preset === "top") s.camera.position.set(0, fit * 1.12, 0.01);
-    else {
-      const d = fit * 1.08, a = THREE.MathUtils.degToRad(48);
-      s.camera.position.set(0, d * Math.sin(a), d * Math.cos(a));
-    }
-    s.controls.target.set(0, 0, 0);
-    s.controls.update();
+    // Frame the whole pitch. Coming from 2D, start from straight above (what the flat board showed) and tilt in.
+    const preset = latest.current.camera.preset;
+    if (!framed.current && latest.current.intro && preset !== "top") {
+      place(s, pose(s, "top"));
+      fly(s, pose(s, preset));
+    } else place(s, pose(s, preset));
+    framed.current = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- camera helpers read the latest props through refs
+  }, [pitch]);
+
+  // Camera preset buttons: glide to the new view.
+  const lastCam = useRef(cam.n);
+  useEffect(() => {
+    const s = S.current;
+    if (!s || lastCam.current === cam.n) return;
+    lastCam.current = cam.n;
+    fly(s, pose(s, cam.preset));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- camera helpers read the latest props through refs
+  }, [cam.n, cam.preset]);
+
+  // Leaving for 2D: tilt to the top view first, so the flat board appears where the 3D pitch was.
+  const { exiting } = props;
+  useEffect(() => {
+    const s = S.current;
+    if (!exiting) return;
+    if (!s) { latest.current.onExited(); return; }
+    fly(s, pose(s, "top"), () => latest.current.onExited(), true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- camera helpers read the latest props through refs
+  }, [exiting]);
+
+  // Face the attacking direction again.
+  const { faceNonce } = props;
+  useEffect(() => {
+    const s = S.current;
+    if (!s || !faceNonce) return;
+    for (const { obj } of s.objects.values()) if (typeof obj.userData.face === "number") obj.rotation.y = obj.userData.face;
     s.render();
-  }, [pitch, cam.preset, cam.n]);
+  }, [faceNonce]);
 
   // --- ground texture from the 2D drawing (latest request wins: rasterizing the SVG is asynchronous) ---------
   const { flatKey } = props;
@@ -445,7 +545,7 @@ export default function Board3D(props: Board3DProps) {
     const n = ++job.current;
     const [, , vw, vh] = PITCHES[latest.current.pitch].vb;
     const clone = svg.cloneNode(true) as SVGSVGElement;
-    clone.querySelectorAll("[data-solid]").forEach((x) => x.remove());
+    clone.querySelectorAll("[data-solid], [data-draft]").forEach((x) => x.remove());
     clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     clone.setAttribute("width", String(vw * TEX_SCALE));
     clone.setAttribute("height", String(vh * TEX_SCALE));
@@ -489,6 +589,7 @@ export default function Board3D(props: Board3DProps) {
           // Face the way the team attacks: home to the right (down in portrait), away the other way.
           const dir = item.team === "away" ? -1 : 1;
           obj.rotation.y = portrait ? (dir === 1 ? 0 : Math.PI) : dir * (Math.PI / 2);
+          obj.userData.face = obj.rotation.y;
         }
         s.solids.add(obj);
         e = { sig, obj, x, z };
@@ -514,6 +615,28 @@ export default function Board3D(props: Board3DProps) {
     if (sel) s.ring.position.set(sel.x, 0.8, sel.z);
     s.render();
   }, [solids, selected, pitch]);
+
+  // --- the line or zone being drawn ---------------------------------------------------------------------------
+  const { draft } = props;
+  useEffect(() => {
+    const s = S.current;
+    if (!s) return;
+    const [cx, cz] = s.center;
+    s.line.visible = draft?.kind === "arrow";
+    s.zone.visible = draft?.kind === "zone";
+    if (draft?.kind === "arrow") {
+      const [[x1, y1], [x2, y2]] = draft.points;
+      const len = Math.max(1, Math.hypot(x2 - x1, y2 - y1));
+      s.line.material.color.set(draft.style === "pass" ? "#ffffff" : "#fde047");
+      s.line.scale.set(len, 0.6, 4);
+      s.line.position.set((x1 + x2) / 2 - cx, 0.9, (y1 + y2) / 2 - cz);
+      s.line.rotation.y = -Math.atan2(y2 - y1, x2 - x1);
+    } else if (draft?.kind === "zone") {
+      s.zone.scale.set(Math.max(1, Math.abs(draft.w)), Math.max(1, Math.abs(draft.h)), 1);
+      s.zone.position.set(draft.x + draft.w / 2 - cx, 0.7, draft.y + draft.h / 2 - cz);
+    }
+    s.render();
+  }, [draft]);
 
   return <div ref={host} className="size-full" />;
 }

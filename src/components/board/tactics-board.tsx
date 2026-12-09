@@ -13,13 +13,14 @@ import { SIGNUPS_OPEN } from "@/lib/flags";
 import type { BoardItem, BoardState, Plan } from "@/lib/types";
 import { Button, Card, Field, Input, LinkButton } from "../ui";
 import type { CameraPreset } from "./board3d";
-import { FORMATIONS, arrangeFormation, easeInOut, formationFits, hitFlat, isFlat, shiftSteps, stepPositions, svgToPng, uid, wavy } from "./geometry";
+import type { Positions } from "./geometry";
+import { FORMATIONS, TEAM_COLOR, arrangeFormation, easeInOut, formationFits, hitFlat, isFlat, shiftSteps, stepPositions, svgToPng, uid, wavy } from "./geometry";
 import { PITCHES, PITCH_KINDS, Pitch, VIEWBOX } from "./pitch";
 
 type Tool = "select" | "home" | "away" | "neutral" | "ball" | "cone" | "goal" | "run" | "pass" | "dribble" | "zone" | "text" | "erase";
-const TEAM_COLOR = { home: "#2563eb", away: "#dc2626", neutral: "#f59e0b" } as const;
 const EMPTY: BoardState = { pitch: "full", items: [], steps: [] };
 const MAX_STEPS = 12;
+const FORMATION_MS = 650; // players running to their new spots
 const STEP_MS = 1400; // one step of the play at 1x speed (explanatory motion, so longer than UI transitions)
 const SPEEDS = [0.5, 1, 2] as const;
 const TAG_PRESETS = ["attack", "defense", "set-piece", "counter", "pressing", "transition"] as const;
@@ -69,6 +70,15 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   const [noWebgl, setNoWebgl] = useState(false);
   const view: View = noWebgl ? "2d" : storedView;
   const [cam, setCam] = useState<{ preset: CameraPreset; n: number }>({ preset: "tv", n: 0 });
+  // 2D <-> 3D: 3D tilts in from a top-down view; leaving 3D tilts back to top-down before the flat board appears.
+  const [switched, setSwitched] = useState(false); // set once the user switches, so the first paint never animates
+  const [exiting3d, setExiting3d] = useState(false);
+  const switchView = (v: View) => {
+    if (v === view || exiting3d) return;
+    setSwitched(true);
+    if (v === "2d") setExiting3d(true); // Board3D calls back when its camera is overhead
+    else viewStore.set("3d");
+  };
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setDraft] = useState<BoardItem | null>(null);
   const drag = useRef<{ id: string; dx: number; dy: number; before: BoardState } | null>(null);
@@ -89,7 +99,11 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   const [loop, setLoop] = useState(false);
   const raf = useRef(0);
   const [glide, setGlide] = useState(true); // false with reduced motion; read once per play, not per item per frame
-  useEffect(() => () => cancelAnimationFrame(raf.current), []);
+  // Formation changes: players run from where they stood to their new spots (`k` goes 0 -> 1).
+  const [morph, setMorph] = useState<{ from: Positions; k: number } | null>(null);
+  const [faceNonce, setFaceNonce] = useState(0);
+  const morphRaf = useRef(0);
+  useEffect(() => () => { cancelAnimationFrame(raf.current); cancelAnimationFrame(morphRaf.current); }, []);
   const steps = board.steps ?? [];
   const positions = useMemo(() => stepPositions(board.items, board.steps), [board.items, board.steps]);
   const last = positions.length - 1;
@@ -108,6 +122,11 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
       p = [a[0] + (b[0] - a[0]) * e, a[1] + (b[1] - a[1]) * e];
     } else {
       p = positions[current][item.id];
+      const from = morph?.from[item.id];
+      if (from && morph) {
+        const e = easeInOut(morph.k);
+        p = [from[0] + (p[0] - from[0]) * e, from[1] + (p[1] - from[1]) * e];
+      }
     }
     return { ...item, x: p[0], y: p[1] };
   };
@@ -171,6 +190,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   type Pt = [number, number];
   function backgroundDown([x, y]: Pt, capture: () => void) {
     if (playing) return;
+    settle();
     setSelected(null);
     if (tool === "home" || tool === "away" || tool === "neutral") {
       commit({ ...board, items: [...board.items, { id: uid(), kind: "player", team: tool, label: String(Math.min(99, countTeam(tool) + 1)), x, y }] });
@@ -191,6 +211,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   /** Returns true when the press was used by the item (select/erase); other tools act on the pitch beneath it. */
   function itemDown(item: BoardItem, [x, y]: Pt, capture: () => void): boolean {
     if (playing || (tool !== "select" && tool !== "erase")) return false;
+    settle();
     if (tool === "erase") { commit({ ...board, items: board.items.filter((i) => i.id !== item.id) }); return true; }
     setSelected(item.id);
     const shown = placed(item);
@@ -270,8 +291,29 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   function applyFormation(team: "home" | "away", name: string) {
     if (!formationFits(board.pitch)) return;
     const items = arrangeFormation(board.items, name, team, board.pitch);
+    const from = positions[current]; // where everyone is shown now (morph from here)
     commit({ ...board, items, steps: shiftSteps(board.items, items, board.steps) });
+    morphFrom(from);
   }
+  function morphFrom(from: Positions) {
+    cancelAnimationFrame(morphRaf.current);
+    if (reducedMotion()) { setMorph(null); setFaceNonce((n) => n + 1); return; }
+    const t0 = performance.now();
+    setMorph({ from, k: 0 });
+    const tick = (now: number) => {
+      const k = Math.min(1, (now - t0) / FORMATION_MS);
+      if (k >= 1) { setMorph(null); setFaceNonce((n) => n + 1); return; }
+      setMorph({ from, k });
+      morphRaf.current = requestAnimationFrame(tick);
+    };
+    morphRaf.current = requestAnimationFrame(tick);
+  }
+  /** Any edit ends a running formation move at its destination. */
+  const settle = () => {
+    if (!morph) return;
+    cancelAnimationFrame(morphRaf.current);
+    setMorph(null);
+  };
 
   // --- steps and playback ---------------------------------------------------------
   function addStep() {
@@ -288,6 +330,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
     setStep(current - 1);
   }
   function play() {
+    settle();
     if (last === 0) return;
     setSelected(null);
     setDraft(null);
@@ -315,6 +358,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
   }
 
   async function exportPng() {
+    flushSync(settle); // capture the final formation, not a frame of the move
     const blob = await svgToPng(svgRef.current!);
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
@@ -343,7 +387,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
     try {
       // Hide the selection outline before capturing the image. Synchronous on purpose: waiting for an animation frame
       // would stall the save in a background tab, where browsers pause frames.
-      flushSync(() => setSelected(null));
+      flushSync(() => { setSelected(null); settle(); });
       const blob = await svgToPng(svgRef.current!);
       const fd = new FormData();
       fd.set("image", blob, "tactic.png");
@@ -388,7 +432,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
     : [];
   // The 3D view redraws its ground texture only when the flat drawing changes.
   const flatKey = is3d
-    ? JSON.stringify([board.pitch, all.filter(isFlat), trails, selected && all.find((i) => i.id === selected && isFlat(i)) ? selected : null])
+    ? JSON.stringify([board.pitch, board.items.filter(isFlat), trails, selected && board.items.find((i) => i.id === selected && isFlat(i)) ? selected : null])
     : "";
   const solids3d = is3d ? all.filter((i) => !isFlat(i)).map(placed) : [];
 
@@ -410,30 +454,34 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
           <button type="button" aria-label={t("deleteSelected")} title={t("deleteSelected")} disabled={!selected || playing} onClick={removeSelected} className="grid size-10 shrink-0 place-items-center rounded-lg text-danger hover:bg-danger/10 disabled:opacity-40"><Trash2 size={18} /></button>
         </Card>
 
-        {/* Board */}
-        <div className="relative overflow-hidden rounded-2xl border border-line bg-surface-2 shadow-sm">
-          <div className="absolute end-2 top-2 z-10 flex gap-1.5">
-            {is3d && (
-              <div className="flex rounded-lg bg-black/55 p-0.5 text-xs font-medium text-white backdrop-blur" role="group" aria-label={t("view3d.camera")}>
-                {(["tv", "top"] as const).map((c) => (
-                  <button key={c} type="button" onClick={() => setCam((v) => ({ preset: c, n: v.n + 1 }))} aria-pressed={cam.preset === c}
-                    className={`h-8 rounded-md px-2.5 ${cam.preset === c ? "bg-white/25" : "hover:bg-white/15"}`}>{t(`view3d.${c}`)}</button>
-                ))}
-              </div>
-            )}
-            <div className="flex rounded-lg bg-black/55 p-0.5 text-xs font-semibold text-white backdrop-blur" role="radiogroup" aria-label={t("view3d.label")}>
-              {(["2d", "3d"] as const).map((v) => (
-                <button key={v} type="button" role="radio" aria-checked={view === v} disabled={v === "3d" && noWebgl}
-                  onClick={() => viewStore.set(v)}
-                  className={`h-8 min-w-10 rounded-md px-2.5 disabled:opacity-40 ${view === v ? "bg-white text-black" : "hover:bg-white/15"}`}>{t(`view3d.${v}`)}</button>
+        {/* View and camera switches sit above the board, so they never cover part of the pitch. */}
+        <div className="flex flex-wrap items-center justify-end gap-1.5">
+          {is3d && (
+            <div className="flex rounded-lg border border-line bg-surface p-0.5 text-xs font-medium" role="group" aria-label={t("view3d.camera")}>
+              {(["tv", "top"] as const).map((c) => (
+                <button key={c} type="button" onClick={() => setCam((v) => ({ preset: c, n: v.n + 1 }))} aria-pressed={cam.preset === c} disabled={exiting3d}
+                  className={`h-8 rounded-md px-2.5 transition-colors ${cam.preset === c ? "bg-accent-soft text-accent" : "text-muted hover:bg-surface-2"}`}>{t(`view3d.${c}`)}</button>
               ))}
             </div>
+          )}
+          <div className="flex rounded-lg border border-line bg-surface p-0.5 text-xs font-semibold" role="radiogroup" aria-label={t("view3d.label")}>
+            {(["2d", "3d"] as const).map((v) => (
+              <button key={v} type="button" role="radio" aria-checked={view === v} disabled={(v === "3d" && noWebgl) || exiting3d}
+                onClick={() => switchView(v)}
+                className={`h-8 min-w-10 rounded-md px-2.5 transition-colors disabled:opacity-40 ${view === v ? "bg-accent text-accent-fg" : "text-muted hover:bg-surface-2"}`}>{t(`view3d.${v}`)}</button>
+            ))}
           </div>
+        </div>
+
+        {/* Board */}
+        <div className="relative overflow-hidden rounded-2xl border border-line bg-surface-2 shadow-sm">
           {is3d && (
             <div className={`${PITCHES[board.pitch].portrait ? "h-[min(82vh,130vw)]" : "h-[min(78vh,64vw)]"} min-h-[340px] w-full`}>
               <Board3D
-                pitch={board.pitch} solids={solids3d} selected={selected} flatKey={flatKey} getFlatSvg={() => svgRef.current}
-                tool={tool} interactive={!playing} camera={cam} label={t("boardLabel")}
+                pitch={board.pitch} solids={solids3d} draft={draft} selected={selected} flatKey={flatKey} getFlatSvg={() => svgRef.current}
+                tool={tool} interactive={!playing && !exiting3d} camera={cam} label={t("boardLabel")}
+                intro={switched} exiting={exiting3d} faceNonce={faceNonce}
+                onExited={() => { viewStore.set("2d"); setExiting3d(false); }}
                 onDown={down3d} onMove={moveTo} onUp={onUp} onCancel={cancel3d} onDouble={double3d} onUnsupported={() => setNoWebgl(true)}
               />
             </div>
@@ -444,7 +492,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
             viewBox={`${vx} ${vy} ${vw} ${vh}`}
             className={is3d
               ? "pointer-events-none absolute start-0 top-0 size-px opacity-0"
-              : `mx-auto block max-h-[78vh] w-full touch-none select-none ${tool === "select" || playing ? "cursor-default" : "cursor-crosshair"}`}
+              : `mx-auto block max-h-[78vh] w-full touch-none select-none ${switched ? "view-in" : ""} ${tool === "select" || playing ? "cursor-default" : "cursor-crosshair"}`}
             role="img" aria-label={t("boardLabel")} aria-hidden={is3d || undefined}
             onPointerDown={(e) => backgroundDown(point(e), () => (e.target as Element).setPointerCapture?.(e.pointerId))}
             onPointerMove={(e) => moveTo(point(e))} onPointerUp={onUp} onPointerCancel={onUp}
@@ -466,7 +514,7 @@ export function TacticsBoard({ plan, mode = "account", initialBoard, onBoardChan
             {all.map((item) => {
               const shown = placed(item);
               return (
-                <g key={item.id} data-solid={isFlat(item) ? undefined : ""} onPointerDown={(e) => { const el = e.currentTarget; if (itemDown(item, point(e), () => el.setPointerCapture?.(e.pointerId))) e.stopPropagation(); }} onDoubleClick={() => editLabel(item)} className={playing ? "" : tool === "erase" ? "cursor-pointer" : "cursor-grab"}>
+                <g key={item.id} data-solid={isFlat(item) ? undefined : ""} data-draft={item === draft ? "" : undefined} onPointerDown={(e) => { const el = e.currentTarget; if (itemDown(item, point(e), () => el.setPointerCapture?.(e.pointerId))) e.stopPropagation(); }} onDoubleClick={() => editLabel(item)} className={playing ? "" : tool === "erase" ? "cursor-pointer" : "cursor-grab"}>
                   <Item item={shown} />
                   {selected === item.id && !playing && <Selection item={shown} />}
                 </g>

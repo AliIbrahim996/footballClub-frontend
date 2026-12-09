@@ -3,6 +3,9 @@ import { PITCH_H, PITCH_W } from "./pitch";
 
 export const uid = () => Math.random().toString(36).slice(2, 9);
 
+/** Team colours, shared by the 2D and 3D views. */
+export const TEAM_COLOR = { home: "#2563eb", away: "#dc2626", neutral: "#f59e0b" } as const;
+
 export const FORMATIONS: Record<string, number[]> = {
   "4-4-2": [4, 4, 2],
   "4-3-3": [4, 3, 3],
