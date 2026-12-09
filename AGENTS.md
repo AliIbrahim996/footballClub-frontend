@@ -13,7 +13,7 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Next.js 16 App Router + Tailwind v4 + next-intl (en/ar). Backend is the separate `footballClub-backend` repo (Django REST); this repo never talks to the DB.
 
 ## Commands
-- `npm run dev`, `npm run build`, `npm run lint` — use **Node 22+**. Run build + lint before finishing.
+- `npm run dev`, `npm run build`, `npm run lint`, `npm test` (vitest, pure logic in `*.test.ts`) — use **Node 22+**. Run build + lint + test before finishing.
 - `docker compose up --build` (frontend) / `--profile with-api` (adds API + PostgreSQL from `../footballClub-backend`).
 
 ## Conventions

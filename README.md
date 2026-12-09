@@ -88,7 +88,7 @@ Set `NEXT_PUBLIC_SITE_URL` to your public origin (used for sitemap, canonical an
 - **Free hosting:** `NEXT_PUBLIC_DESIGNER_ONLY=1` runs only the public pages and the free designer with no backend or database. See [docs/DEPLOY.md](docs/DEPLOY.md#launch-for-free-designer--contact-us-no-backend-no-database) for hosts, Stripe, ads, Google Cloud and the Android APK.
 
 ## Scripts
-`npm run dev` · `npm run build` · `npm run lint`
+`npm run dev` · `npm run build` · `npm run lint` · `npm test` (vitest unit tests for the board geometry)
 
 ## License
 [MIT](LICENSE) © 2026 Ali Ibrahim
